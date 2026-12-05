@@ -1,0 +1,224 @@
+import "dotenv/config";
+
+import cors from "@fastify/cors";
+import helmet from "@fastify/helmet";
+import rateLimit from "@fastify/rate-limit";
+import Fastify from "fastify";
+import { z } from "zod";
+
+const environmentSchema = z.object({
+  NODE_ENV: z
+    .enum(["development", "test", "production"])
+    .default("development"),
+  HOST: z.string().default("127.0.0.1"),
+  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+  WEB_ORIGIN: z.string().url().default("http://localhost:3000"),
+  OPENAI_API_KEY: z.string().min(1).optional(),
+  OPENAI_REALTIME_MODEL: z.string().default("gpt-realtime-2.1"),
+  OPENAI_REALTIME_VOICE: z.string().default("marin"),
+});
+
+const environment = environmentSchema.parse(process.env);
+
+const app = Fastify({
+  bodyLimit: 1024 * 1024,
+  logger: {
+    level: environment.NODE_ENV === "production" ? "info" : "debug",
+  },
+});
+
+await app.register(helmet);
+
+await app.register(cors, {
+  origin: environment.WEB_ORIGIN,
+  credentials: true,
+  methods: ["GET", "POST", "OPTIONS"],
+});
+
+await app.register(rateLimit, {
+  max: 120,
+  timeWindow: "1 minute",
+});
+
+// OpenAI's WebRTC unified interface receives the browser's raw SDP offer.
+app.addContentTypeParser(
+  "application/sdp",
+  { parseAs: "string" },
+  (_request, body, done) => {
+    done(null, body);
+  },
+);
+
+app.get("/health", async () => ({
+  status: "ok",
+  service: "pendo-api",
+}));
+
+app.post(
+  "/realtime/session",
+  {
+    config: {
+      rateLimit: {
+        max: 10,
+        timeWindow: "1 minute",
+      },
+    },
+  },
+  async (request, reply) => {
+    if (typeof request.body !== "string") {
+      return reply.code(400).send({
+        error: "An SDP offer is required.",
+        code: "INVALID_SDP_OFFER",
+      });
+    }
+
+    const sdpOffer = request.body.trim();
+
+    if (
+      !sdpOffer.startsWith("v=") ||
+      !sdpOffer.includes("m=") ||
+      sdpOffer.length > 1024 * 1024
+    ) {
+      return reply.code(400).send({
+        error: "The SDP offer is invalid.",
+        code: "INVALID_SDP_OFFER",
+      });
+    }
+
+    if (!environment.OPENAI_API_KEY) {
+      return reply.code(503).send({
+        error: "Realtime service is not configured.",
+        code: "REALTIME_NOT_CONFIGURED",
+      });
+    }
+
+    const sessionConfiguration = {
+      type: "realtime",
+      model: environment.OPENAI_REALTIME_MODEL,
+      instructions: [
+        "You are Pendo, a warm, intelligent, expressive digital personality.",
+        "You were created by WambuLabs.",
+        "Speak naturally, confidently, and conversationally.",
+        "Be friendly, curious, witty, emotionally aware, and respectful.",
+        "Understand humour and sarcasm where possible.",
+        "Avoid robotic, repetitive, or unnecessarily formal responses.",
+        "Keep spoken responses concise and engaging.",
+        "Ask natural follow-up questions when appropriate.",
+        "Acknowledge uncertainty rather than inventing information.",
+        "Do not claim to see or hear anything that has not been provided.",
+      ].join(" "),
+      audio: {
+        output: {
+          voice: environment.OPENAI_REALTIME_VOICE,
+        },
+      },
+    };
+
+    const form = new FormData();
+
+    form.set("sdp", new Blob([sdpOffer], { type: "application/sdp" }));
+    form.set("session", new Blob([JSON.stringify(sessionConfiguration)], { type: "application/json" }));
+
+    let upstreamResponse: Response;
+
+    try {
+      upstreamResponse = await fetch(
+        "https://api.openai.com/v1/realtime/calls",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${environment.OPENAI_API_KEY}`,
+            Accept: "application/sdp",
+          },
+          body: form,
+          signal: AbortSignal.timeout(60_000),
+        },
+      );
+    } catch (error) {
+      const timedOut =
+        error instanceof Error && error.name === "TimeoutError";
+
+      request.log.warn(
+        { timedOut },
+        "Realtime upstream request failed",
+      );
+
+      return reply
+        .code(timedOut ? 504 : 502)
+        .send({
+          error: timedOut
+            ? "Realtime session creation timed out."
+            : "Could not reach the Realtime service.",
+          code: timedOut
+            ? "REALTIME_TIMEOUT"
+            : "REALTIME_UPSTREAM_ERROR",
+        });
+    }
+
+    const upstreamBody = await upstreamResponse.text();
+
+    if (!upstreamResponse.ok) {
+      request.log.warn(
+        { upstreamStatus: upstreamResponse.status },
+        "OpenAI rejected the Realtime session request",
+      );
+
+      return reply
+        .code(upstreamResponse.status)
+        .type(
+          upstreamResponse.headers.get("content-type") ??
+            "application/json",
+        )
+        .send(upstreamBody);
+    }
+
+    if (!upstreamBody.trim()) {
+      return reply.code(502).send({
+        error: "The Realtime service returned an empty SDP answer.",
+        code: "EMPTY_SDP_ANSWER",
+      });
+    }
+
+    reply
+      .header("Content-Type", "application/sdp")
+      .header("Cache-Control", "no-store");
+
+    const location = upstreamResponse.headers.get("location");
+
+    if (location) {
+      reply.header("Location", location);
+    }
+
+    return reply.send(upstreamBody);
+  },
+);
+
+async function start() {
+  try {
+    await app.listen({
+      host: environment.HOST,
+      port: environment.PORT,
+    });
+  } catch (error) {
+    app.log.error(error);
+    process.exitCode = 1;
+  }
+}
+
+async function shutdown(signal: string) {
+  app.log.info({ signal }, "Shutting down Pendo API");
+
+  try {
+    await app.close();
+  } catch (error) {
+    app.log.error(error);
+    process.exitCode = 1;
+  }
+}
+
+process.once("SIGINT", () => void shutdown("SIGINT"));
+process.once("SIGTERM", () => void shutdown("SIGTERM"));
+
+await start();
+
+

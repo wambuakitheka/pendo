@@ -1,0 +1,656 @@
+"use client";
+
+import {
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
+import {
+  ArrowUp,
+  AudioLines,
+  Clock3,
+  Headphones,
+  Mic,
+  MessageCircle,
+  ShieldCheck,
+  Sparkles,
+  Volume2,
+  Wifi,
+  WifiOff,
+  X,
+} from "lucide-react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Separator } from "@/components/ui/separator";
+import { Textarea } from "@/components/ui/textarea";
+
+type Message = {
+  id: number;
+  content: string;
+  createdAt: string;
+};
+
+type ConnectionStatus =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "error";
+
+const suggestions = [
+  "Tell me something interesting.",
+  "Let's talk about creativity.",
+  "What makes a great conversation?",
+];
+
+const API_URL =
+  process.env.NEXT_PUBLIC_PENDO_API_URL?.replace(/\/$/, "") ??
+  "http://127.0.0.1:4000";
+
+export function TalkInterface() {
+  const [draft, setDraft] = useState("");
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [notice, setNotice] = useState("");
+  const [microphoneConsent, setMicrophoneConsent] = useState(false);
+  const [connectionStatus, setConnectionStatus] =
+    useState<ConnectionStatus>("disconnected");
+
+  const peerConnectionRef = useRef<RTCPeerConnection | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  function releaseMedia() {
+    const peerConnection = peerConnectionRef.current;
+
+    if (peerConnection) {
+      peerConnection.ontrack = null;
+      peerConnection.onconnectionstatechange = null;
+      peerConnection.close();
+      peerConnectionRef.current = null;
+    }
+
+    const localStream = localStreamRef.current;
+
+    if (localStream) {
+      for (const track of localStream.getTracks()) {
+        track.stop();
+      }
+
+      localStreamRef.current = null;
+    }
+
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.srcObject = null;
+    }
+  }
+
+  function stopConversation() {
+    releaseMedia();
+    setConnectionStatus("disconnected");
+    setNotice("Your conversation has ended. Your microphone is off.");
+  }
+
+  useEffect(() => {
+    return () => {
+      releaseMedia();
+    };
+  }, []);
+
+  async function startConversation() {
+    if (!microphoneConsent) {
+      setNotice(
+        "Please read and accept the microphone consent before starting.",
+      );
+      return;
+    }
+
+    if (
+      !navigator.mediaDevices?.getUserMedia ||
+      !window.RTCPeerConnection
+    ) {
+      setConnectionStatus("error");
+      setNotice(
+        "This browser cannot start a secure voice conversation. Use an up-to-date browser over HTTPS or localhost.",
+      );
+      return;
+    }
+
+    if (connectionStatus === "connecting" || connectionStatus === "connected") {
+      return;
+    }
+
+    releaseMedia();
+    setNotice("");
+    setConnectionStatus("connecting");
+
+    try {
+      // This is the first point at which the browser requests microphone access.
+      const localStream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      });
+
+      localStreamRef.current = localStream;
+
+      const peerConnection = new RTCPeerConnection();
+      peerConnectionRef.current = peerConnection;
+
+      for (const track of localStream.getAudioTracks()) {
+        peerConnection.addTrack(track, localStream);
+      }
+
+      peerConnection.ontrack = (event) => {
+        const remoteAudio = audioRef.current;
+
+        if (!remoteAudio) return;
+
+        remoteAudio.srcObject =
+          event.streams[0] ?? new MediaStream([event.track]);
+
+        void remoteAudio.play().catch(() => {
+          setNotice(
+            "Pendo is connected, but audio playback was blocked. Check your browser's audio playback permissions.",
+          );
+        });
+      };
+
+      peerConnection.onconnectionstatechange = () => {
+        const state = peerConnection.connectionState;
+
+        if (state === "connected") {
+          setConnectionStatus("connected");
+          setNotice("You're connected. You can speak to Pendo naturally.");
+        } else if (state === "failed") {
+          setConnectionStatus("error");
+          setNotice(
+            "The voice connection failed. End the session and try again.",
+          );
+        } else if (state === "closed") {
+          setConnectionStatus("disconnected");
+        }
+      };
+
+      const offer = await peerConnection.createOffer();
+      await peerConnection.setLocalDescription(offer);
+
+      const sdpOffer = peerConnection.localDescription?.sdp;
+
+      if (!sdpOffer) {
+        throw new Error("The browser did not produce a valid SDP offer.");
+      }
+
+      const response = await fetch(`${API_URL}/realtime/session`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/sdp",
+          Accept: "application/sdp",
+        },
+        body: sdpOffer,
+        cache: "no-store",
+      });
+
+      const sdpAnswer = await response.text();
+
+      if (!response.ok) {
+        let message = sdpAnswer;
+
+        try {
+          const payload = JSON.parse(sdpAnswer) as {
+            error?: string;
+            message?: string;
+          };
+
+          message = payload.error ?? payload.message ?? sdpAnswer;
+        } catch {
+          // The API may return a plain-text error.
+        }
+
+        throw new Error(
+          message || `Realtime session failed with HTTP ${response.status}.`,
+        );
+      }
+
+      if (!sdpAnswer.trim()) {
+        throw new Error("The Realtime service returned an empty answer.");
+      }
+
+      await peerConnection.setRemoteDescription({
+        type: "answer",
+        sdp: sdpAnswer,
+      });
+    } catch (error) {
+      releaseMedia();
+      setConnectionStatus("error");
+
+      const message =
+        error instanceof Error
+          ? error.message
+          : "An unexpected error prevented the voice connection.";
+
+      setNotice(message);
+    }
+  }
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    const content = draft.trim();
+
+    if (!content) return;
+
+    setMessages((current) => [
+      ...current,
+      {
+        id: Date.now(),
+        content,
+        createdAt: new Date().toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+      },
+    ]);
+
+    setDraft("");
+    setNotice(
+      "This text is saved in the local preview. Speak aloud during a live voice session to talk with Pendo.",
+    );
+  }
+
+  const isConnecting = connectionStatus === "connecting";
+  const isConnected = connectionStatus === "connected";
+  const hasActiveSession = isConnecting || isConnected;
+
+  const connectionLabel = isConnecting
+    ? "Connecting"
+    : isConnected
+      ? "Connected"
+      : connectionStatus === "error"
+        ? "Connection error"
+        : "Not connected";
+
+  return (
+    <div className="mx-auto w-full max-w-7xl space-y-7 px-5 py-7 md:px-8 md:py-9">
+      <audio ref={audioRef} autoPlay playsInline />
+
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="outline" className="gap-1.5 rounded-full px-3 py-1">
+            <AudioLines className="size-3" />
+            TALK TO PENDO
+          </Badge>
+          <Badge variant="secondary">Live voice</Badge>
+        </div>
+
+        <div className="max-w-3xl space-y-2">
+          <h1 className="text-3xl font-medium tracking-tight md:text-4xl">
+            A conversation that feels{" "}
+            <span className="font-serif italic text-[#8273ad]">
+              natural.
+            </span>
+          </h1>
+          <p className="text-sm leading-7 text-muted-foreground md:text-base">
+            Meet Pendo in a space designed for thoughtful, expressive,
+            voice-first conversation.
+          </p>
+        </div>
+      </section>
+
+      <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_300px]">
+        <Card className="min-w-0 overflow-hidden rounded-2xl border-border/70 shadow-sm">
+          <CardHeader className="flex flex-row items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-[#eeeaf3] text-[#71618f]">
+                <Sparkles className="size-5" />
+              </div>
+              <div className="min-w-0 space-y-0.5">
+                <CardTitle className="text-sm">Pendo</CardTitle>
+                <CardDescription className="text-xs">
+                  Your AI personality · Created by WambuLabs
+                </CardDescription>
+              </div>
+            </div>
+
+            <Badge variant="outline" className="shrink-0 gap-1.5">
+              <span
+                className={`size-1.5 rounded-full ${
+                  isConnected
+                    ? "bg-emerald-500"
+                    : isConnecting
+                      ? "animate-pulse bg-amber-500"
+                      : connectionStatus === "error"
+                        ? "bg-red-500"
+                        : "bg-muted-foreground"
+                }`}
+              />
+              {connectionLabel}
+            </Badge>
+          </CardHeader>
+
+          <CardContent className="space-y-5 p-4 sm:p-6">
+            <div className="flex min-h-[360px] flex-col justify-center gap-6 sm:min-h-[420px]">
+              <div className="mx-auto flex w-full max-w-lg flex-col items-center gap-5 py-8 text-center">
+                <div
+                  className={`relative grid size-28 place-items-center rounded-full bg-[#eeeaf3] ${
+                    isConnected ? "ring-4 ring-emerald-500/15" : ""
+                  }`}
+                >
+                  <div className="absolute inset-2 rounded-full border border-[#cfc4df]" />
+                  <div className="grid size-16 place-items-center rounded-full bg-[#292631] font-serif text-4xl text-[#f5f3ef] shadow-lg">
+                    p
+                  </div>
+                  <span
+                    className={`absolute right-2 top-3 size-3 rounded-full border-2 border-card ${
+                      isConnected
+                        ? "bg-emerald-500"
+                        : isConnecting
+                          ? "animate-pulse bg-amber-500"
+                          : "bg-[#8273ad]"
+                    }`}
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <h2 className="text-xl font-medium tracking-tight">
+                    {isConnected
+                      ? "I'm listening."
+                      : isConnecting
+                        ? "Connecting to you..."
+                        : "Hello. I'm Pendo."}
+                  </h2>
+                  <p className="mx-auto max-w-sm text-sm leading-6 text-muted-foreground">
+                    {isConnected
+                      ? "Go ahead. Speak naturally, and I'll respond with my voice."
+                      : isConnecting
+                        ? "Establishing a secure voice connection. This may take a moment."
+                        : "Start a voice conversation when you're ready. Your microphone stays off until you give consent and begin."}
+                  </p>
+                </div>
+
+                {isConnected && (
+                  <Badge variant="secondary" className="gap-1.5">
+                    <AudioLines className="size-3.5" />
+                    Live voice session
+                  </Badge>
+                )}
+
+                {!hasActiveSession && (
+                  <div className="flex flex-wrap justify-center gap-2">
+                    {suggestions.map((suggestion) => (
+                      <Button
+                        key={suggestion}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-auto whitespace-normal rounded-full px-3 py-2 text-xs"
+                        onClick={() => setDraft(suggestion)}
+                      >
+                        {suggestion}
+                      </Button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {messages.length > 0 && (
+                <div
+                  className="flex flex-col gap-4"
+                  aria-live="polite"
+                  aria-label="Local text preview"
+                >
+                  <div className="flex justify-center">
+                    <Badge variant="outline" className="font-normal">
+                      Local text notes · Not sent to Pendo
+                    </Badge>
+                  </div>
+
+                  {messages.map((message) => (
+                    <div
+                      key={message.id}
+                      className="ml-auto max-w-[85%] space-y-1"
+                    >
+                      <div className="rounded-2xl rounded-br-md bg-[#292631] px-4 py-3 text-sm leading-6 text-white">
+                        {message.content}
+                      </div>
+                      <p className="text-right text-[10px] text-muted-foreground">
+                        You · {message.createdAt}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {notice && (
+              <div
+                role="status"
+                className="rounded-xl border border-border bg-muted/40 px-4 py-3 text-xs leading-5 text-muted-foreground"
+              >
+                {notice}
+              </div>
+            )}
+
+            <Separator />
+
+            <form onSubmit={handleSubmit} className="space-y-3">
+              <Textarea
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                placeholder="Add a local text note..."
+                aria-label="Local text note"
+                rows={3}
+                className="min-h-24 resize-y rounded-xl"
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <MessageCircle className="size-3.5" />
+                  Local notes only
+                </div>
+
+                <Button
+                  type="submit"
+                  disabled={!draft.trim()}
+                  variant="outline"
+                  className="gap-2 rounded-full px-4"
+                >
+                  Add note
+                  <ArrowUp className="size-4" />
+                </Button>
+              </div>
+            </form>
+          </CardContent>
+        </Card>
+
+        <aside className="space-y-4">
+          <Card className="rounded-2xl border-border/70 shadow-none">
+            <CardHeader className="pb-3">
+              <CardTitle className="text-sm">Voice connection</CardTitle>
+              <CardDescription>
+                Your microphone is only activated after consent and when you
+                start a session.
+              </CardDescription>
+            </CardHeader>
+
+            <CardContent className="space-y-4">
+              <div className="flex items-center gap-3">
+                <span className="grid size-9 place-items-center rounded-lg bg-muted">
+                  {isConnected ? (
+                    <Wifi className="size-4 text-emerald-600" />
+                  ) : (
+                    <WifiOff className="size-4 text-muted-foreground" />
+                  )}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium">AI service</p>
+                  <p className="text-xs text-muted-foreground">
+                    {isConnected
+                      ? "Realtime session active"
+                      : isConnecting
+                        ? "Negotiating connection"
+                        : "Waiting for a session"}
+                  </p>
+                </div>
+                <Badge variant="outline">
+                  {isConnected ? "Live" : isConnecting ? "Connecting" : "Offline"}
+                </Badge>
+              </div>
+
+              <Separator />
+
+              <div className="flex items-center gap-3">
+                <span className="grid size-9 place-items-center rounded-lg bg-muted">
+                  <Mic className="size-4 text-muted-foreground" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium">Microphone</p>
+                  <p className="text-xs text-muted-foreground">
+                    {isConnected
+                      ? "Active for this session"
+                      : isConnecting
+                        ? "Permission granted for connection"
+                        : "Off"}
+                  </p>
+                </div>
+                <Badge variant="outline">
+                  {isConnected ? "Active" : "Off"}
+                </Badge>
+              </div>
+
+              <Separator />
+
+              <div className="flex items-center gap-3">
+                <span className="grid size-9 place-items-center rounded-lg bg-muted">
+                  <Volume2 className="size-4 text-muted-foreground" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium">Voice output</p>
+                  <p className="text-xs text-muted-foreground">
+                    {isConnected ? "Receiving Pendo's audio" : "Not connected"}
+                  </p>
+                </div>
+                <Badge variant="outline">
+                  {isConnected ? "Ready" : "Off"}
+                </Badge>
+              </div>
+
+              <Separator />
+
+              <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-border p-3">
+                <input
+                  type="checkbox"
+                  checked={microphoneConsent}
+                  onChange={(event) =>
+                    setMicrophoneConsent(event.target.checked)
+                  }
+                  disabled={hasActiveSession}
+                  className="mt-0.5 size-4 shrink-0 accent-[#8273ad]"
+                />
+                <span className="space-y-1">
+                  <span className="block text-sm font-medium">
+                    I consent to microphone access
+                  </span>
+                  <span className="block text-xs leading-5 text-muted-foreground">
+                    I understand my microphone will be used to send my voice
+                    to Pendo during this live conversation. I can end the
+                    session at any time to turn it off.
+                  </span>
+                </span>
+              </label>
+
+              {!hasActiveSession ? (
+                <Button
+                  onClick={startConversation}
+                  disabled={!microphoneConsent}
+                  className="w-full gap-2"
+                >
+                  <Headphones className="size-4" />
+                  Start voice conversation
+                </Button>
+              ) : (
+                <Button
+                  onClick={stopConversation}
+                  variant="destructive"
+                  className="w-full gap-2"
+                >
+                  <X className="size-4" />
+                  End conversation
+                </Button>
+              )}
+
+              <p className="text-center text-xs leading-5 text-muted-foreground">
+                Camera access is not requested or enabled by this voice
+                connection.
+              </p>
+            </CardContent>
+          </Card>
+
+          <Card className="rounded-2xl border-border/70 shadow-none">
+            <CardHeader className="pb-3">
+              <CardTitle className="text-sm">Conversation principles</CardTitle>
+              <CardDescription>
+                What we&apos;re building toward.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="flex gap-3">
+                <MessageCircle className="mt-0.5 size-4 shrink-0 text-[#8273ad]" />
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">Natural turn-taking</p>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    Comfortable pauses and responsive exchanges.
+                  </p>
+                </div>
+              </div>
+              <div className="flex gap-3">
+                <AudioLines className="mt-0.5 size-4 shrink-0 text-[#8273ad]" />
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">Voice presence</p>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    Expressive speech and interruption handling.
+                  </p>
+                </div>
+              </div>
+              <div className="flex gap-3">
+                <ShieldCheck className="mt-0.5 size-4 shrink-0 text-[#8273ad]" />
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">User control</p>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    Clear microphone consent and session controls.
+                  </p>
+                </div>
+              </div>
+              <div className="flex gap-3">
+                <Clock3 className="mt-0.5 size-4 shrink-0 text-[#8273ad]" />
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">Low latency</p>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    Conversations that keep their natural rhythm.
+                  </p>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        </aside>
+      </div>
+
+      <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-5 text-xs text-muted-foreground">
+        <span>A WambuLabs creation.</span>
+        <span>Live voice uses a direct WebRTC connection.</span>
+      </footer>
+    </div>
+  );
+}
+

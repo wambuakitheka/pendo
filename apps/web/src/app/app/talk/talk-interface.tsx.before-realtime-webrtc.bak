@@ -1,0 +1,337 @@
+"use client";
+
+import { useState, type FormEvent } from "react";
+import {
+  ArrowUp,
+  AudioLines,
+  Clock3,
+  Headphones,
+  Mic,
+  MessageCircle,
+  ShieldCheck,
+  Sparkles,
+  Volume2,
+  WifiOff,
+} from "lucide-react";
+
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
+import { Separator } from "@/components/ui/separator";
+import { Textarea } from "@/components/ui/textarea";
+
+type Message = {
+  id: number;
+  content: string;
+  createdAt: string;
+};
+
+const suggestions = [
+  "Tell me something interesting.",
+  "Let's talk about creativity.",
+  "What makes a great conversation?",
+];
+
+export function TalkInterface() {
+  const [draft, setDraft] = useState("");
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [notice, setNotice] = useState("");
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    const content = draft.trim();
+
+    if (!content) return;
+
+    setMessages((current) => [
+      ...current,
+      {
+        id: Date.now(),
+        content,
+        createdAt: new Date().toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+      },
+    ]);
+
+    setDraft("");
+    setNotice(
+      "Your message is saved in this local preview. Pendo cannot respond until its AI conversation service is connected.",
+    );
+  }
+
+  return (
+    <div className="mx-auto w-full max-w-7xl space-y-7 px-5 py-7 md:px-8 md:py-9">
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge variant="outline" className="gap-1.5 rounded-full px-3 py-1">
+            <AudioLines className="size-3" />
+            TALK TO PENDO
+          </Badge>
+          <Badge variant="secondary">Interface preview</Badge>
+        </div>
+
+        <div className="max-w-3xl space-y-2">
+          <h1 className="text-3xl font-medium tracking-tight md:text-4xl">
+            A conversation that feels <span className="font-serif italic text-[#8273ad]">natural.</span>
+          </h1>
+          <p className="text-sm leading-7 text-muted-foreground md:text-base">
+            Meet Pendo in a space designed for thoughtful, expressive,
+            voice-first conversation.
+          </p>
+        </div>
+      </section>
+
+      <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_300px]">
+        <Card className="min-w-0 overflow-hidden rounded-2xl border-border/70 shadow-sm">
+          <CardHeader className="flex flex-row items-center justify-between gap-3 border-b border-border/70 px-5 py-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-[#eeeaf3] text-[#71618f]">
+                <Sparkles className="size-5" />
+              </div>
+              <div className="min-w-0 space-y-0.5">
+                <CardTitle className="text-sm">Pendo</CardTitle>
+                <CardDescription className="text-xs">
+                  Your AI personality
+                </CardDescription>
+              </div>
+            </div>
+
+            <Badge variant="outline" className="shrink-0 gap-1.5">
+              <span className="size-1.5 rounded-full bg-amber-500" />
+              Not connected
+            </Badge>
+          </CardHeader>
+
+          <CardContent className="space-y-5 p-4 sm:p-6">
+            <div className="flex min-h-[360px] flex-col justify-center gap-6 sm:min-h-[420px]">
+              {messages.length === 0 ? (
+                <div className="mx-auto flex w-full max-w-lg flex-col items-center gap-5 py-8 text-center">
+                  <div className="relative grid size-28 place-items-center rounded-full bg-[#eeeaf3]">
+                    <div className="absolute inset-2 rounded-full border border-[#cfc4df]" />
+                    <div className="grid size-16 place-items-center rounded-full bg-[#292631] font-serif text-4xl text-[#f5f3ef] shadow-lg">
+                      p
+                    </div>
+                    <span className="absolute right-2 top-3 size-3 rounded-full border-2 border-card bg-[#8273ad]" />
+                  </div>
+
+                  <div className="space-y-2">
+                    <h2 className="text-xl font-medium tracking-tight">
+                      Hello. I&apos;m Pendo.
+                    </h2>
+                    <p className="mx-auto max-w-sm text-sm leading-6 text-muted-foreground">
+                      This is where our conversations will happen. The
+                      experience is taking shape; my live AI connection
+                      isn&apos;t switched on yet.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap justify-center gap-2">
+                    {suggestions.map((suggestion) => (
+                      <Button
+                        key={suggestion}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="h-auto whitespace-normal rounded-full px-3 py-2 text-xs"
+                        onClick={() => setDraft(suggestion)}
+                      >
+                        {suggestion}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div
+                  className="flex flex-col gap-4"
+                  aria-live="polite"
+                  aria-label="Local conversation preview"
+                >
+                  <div className="flex justify-center">
+                    <Badge variant="outline" className="font-normal">
+                      Local preview · No AI response
+                    </Badge>
+                  </div>
+
+                  {messages.map((message) => (
+                    <div
+                      key={message.id}
+                      className="ml-auto max-w-[85%] space-y-1"
+                    >
+                      <div className="rounded-2xl rounded-br-md bg-[#292631] px-4 py-3 text-sm leading-6 text-white">
+                        {message.content}
+                      </div>
+                      <p className="text-right text-[10px] text-muted-foreground">
+                        You · {message.createdAt}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {notice && (
+              <div
+                role="status"
+                className="rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-xs leading-5 text-muted-foreground"
+              >
+                {notice}
+              </div>
+            )}
+
+            <Separator />
+
+            <form onSubmit={handleSubmit} className="space-y-3">
+              <Textarea
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+                placeholder="Write a message for the local preview..."
+                aria-label="Message to Pendo"
+                rows={3}
+                className="min-h-24 resize-y rounded-xl"
+              />
+
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <MessageCircle className="size-3.5" />
+                  Local text preview only
+                </div>
+
+                <Button
+                  type="submit"
+                  disabled={!draft.trim()}
+                  className="gap-2 rounded-full px-4"
+                >
+                  Add to preview
+                  <ArrowUp className="size-4" />
+                </Button>
+              </div>
+            </form>
+          </CardContent>
+        </Card>
+
+        <aside className="space-y-4">
+          <Card className="rounded-2xl border-border/70 shadow-none">
+            <CardHeader className="pb-3">
+              <CardTitle className="text-sm">Voice connection</CardTitle>
+              <CardDescription>
+                The components needed for a live conversation.
+              </CardDescription>
+            </CardHeader>
+
+            <CardContent className="space-y-4">
+              <div className="flex items-center gap-3">
+                <span className="grid size-9 place-items-center rounded-lg bg-muted">
+                  <WifiOff className="size-4 text-muted-foreground" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium">AI service</p>
+                  <p className="text-xs text-muted-foreground">
+                    Not configured
+                  </p>
+                </div>
+                <Badge variant="outline">Offline</Badge>
+              </div>
+
+              <Separator />
+
+              <div className="flex items-center gap-3">
+                <span className="grid size-9 place-items-center rounded-lg bg-muted">
+                  <Mic className="size-4 text-muted-foreground" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium">Microphone</p>
+                  <p className="text-xs text-muted-foreground">
+                    Not requested
+                  </p>
+                </div>
+                <Badge variant="outline">Inactive</Badge>
+              </div>
+
+              <Separator />
+
+              <div className="flex items-center gap-3">
+                <span className="grid size-9 place-items-center rounded-lg bg-muted">
+                  <Volume2 className="size-4 text-muted-foreground" />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <p className="text-sm font-medium">Voice output</p>
+                  <p className="text-xs text-muted-foreground">
+                    Not connected
+                  </p>
+                </div>
+                <Badge variant="outline">Inactive</Badge>
+              </div>
+
+              <Button disabled variant="outline" className="w-full gap-2">
+                <Headphones className="size-4" />
+                Start voice conversation
+              </Button>
+            </CardContent>
+          </Card>
+
+          <Card className="rounded-2xl border-border/70 shadow-none">
+            <CardHeader className="pb-3">
+              <CardTitle className="text-sm">Conversation principles</CardTitle>
+              <CardDescription>
+                What we&apos;re building toward.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <div className="flex gap-3">
+                <MessageCircle className="mt-0.5 size-4 shrink-0 text-[#8273ad]" />
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">Natural turn-taking</p>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    Comfortable pauses and responsive exchanges.
+                  </p>
+                </div>
+              </div>
+              <div className="flex gap-3">
+                <AudioLines className="mt-0.5 size-4 shrink-0 text-[#8273ad]" />
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">Voice presence</p>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    Expressive speech and interruption handling.
+                  </p>
+                </div>
+              </div>
+              <div className="flex gap-3">
+                <ShieldCheck className="mt-0.5 size-4 shrink-0 text-[#8273ad]" />
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">User control</p>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    Clear microphone consent and session controls.
+                  </p>
+                </div>
+              </div>
+              <div className="flex gap-3">
+                <Clock3 className="mt-0.5 size-4 shrink-0 text-[#8273ad]" />
+                <div className="space-y-1">
+                  <p className="text-sm font-medium">Low latency</p>
+                  <p className="text-xs leading-5 text-muted-foreground">
+                    Conversations that keep their natural rhythm.
+                  </p>
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        </aside>
+      </div>
+
+      <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-5 text-xs text-muted-foreground">
+        <span>A WambuLabs creation.</span>
+        <span>Voice and AI services are not connected in this preview.</span>
+      </footer>
+    </div>
+  );
+}
+

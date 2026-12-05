@@ -1,0 +1,25 @@
+import {
+  SidebarInset,
+  SidebarProvider,
+} from "@/components/ui/sidebar";
+import { AppSidebar } from "@/components/app/app-sidebar";
+import { WorkspaceHeader } from "@/components/app/workspace-header";
+
+export default function WorkspaceLayout({
+  children,
+}: Readonly<{
+  children: React.ReactNode;
+}>) {
+  return (
+    <SidebarProvider>
+      <AppSidebar />
+      <SidebarInset className="h-svh min-h-0 min-w-0 overflow-hidden"> 
+        <WorkspaceHeader />
+
+        <div className="min-h-0 min-w-0 flex-1 overflow-hidden">{children}</div>
+      </SidebarInset>
+    </SidebarProvider>
+  );
+}
+
+

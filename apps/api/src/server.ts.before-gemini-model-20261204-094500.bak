@@ -1,0 +1,528 @@
+import "dotenv/config";
+
+import cors from "@fastify/cors";
+import helmet from "@fastify/helmet";
+import rateLimit from "@fastify/rate-limit";
+import Fastify from "fastify";
+import OpenAI from "openai";
+import { z } from "zod";
+
+const environmentSchema = z.object({
+  NODE_ENV: z
+    .enum(["development", "test", "production"])
+    .default("development"),
+  HOST: z.string().default("127.0.0.1"),
+  PORT: z.coerce.number().int().min(1).max(65535).default(4000),
+  WEB_ORIGIN: z.string().url().default("http://localhost:3000"),
+  OPENAI_API_KEY: z.string().min(1).optional(),
+  GEMINI_API_KEY: z.string().min(1).optional(),
+  GEMINI_MODEL: z.string().default("gemini-2.5-flash-lite"),
+  OPENAI_REALTIME_MODEL: z.string().default("gpt-realtime-2.1"),
+  OPENAI_REALTIME_VOICE: z.string().default("marin"),
+});
+
+const environment = environmentSchema.parse(process.env);
+
+const openai = environment.OPENAI_API_KEY
+  ? new OpenAI({
+      apiKey: environment.OPENAI_API_KEY,
+    })
+  : null;
+
+const app = Fastify({
+  bodyLimit: 1024 * 1024,
+  logger: {
+    level: environment.NODE_ENV === "production" ? "info" : "debug",
+  },
+});
+
+await app.register(helmet);
+
+await app.register(cors, {
+  origin: environment.WEB_ORIGIN,
+  credentials: true,
+  methods: ["GET", "POST", "OPTIONS"],
+});
+
+await app.register(rateLimit, {
+  max: 120,
+  timeWindow: "1 minute",
+});
+
+// OpenAI's WebRTC unified interface receives the browser's raw SDP offer.
+app.addContentTypeParser(
+  "application/sdp",
+  { parseAs: "string" },
+  (_request, body, done) => {
+    done(null, body);
+  },
+);
+
+app.get("/health", async () => ({
+  status: "ok",
+  service: "pendo-api",
+}));
+// Gemini-powered text conversation. The API key remains server-side.
+const chatMessageSchema = z.object({
+  role: z.enum(["user", "assistant"]),
+  content: z.string().trim().min(1).max(4000),
+});
+
+const chatRequestSchema = z.object({
+  messages: z.array(chatMessageSchema).min(1).max(20),
+});
+
+const geminiResponseSchema = z.object({
+  candidates: z.array(
+    z.object({
+      content: z.object({
+        parts: z.array(
+          z.object({
+            text: z.string().optional(),
+          }),
+        ).optional(),
+      }).optional(),
+    }),
+  ).optional(),
+});
+
+const PENDO_CHAT_INSTRUCTIONS = [
+  "You are Pendo, a warm, intelligent, expressive digital personality.",
+  "You were created by WambuLabs.",
+  "Speak naturally, confidently, and conversationally.",
+  "Be friendly, curious, witty, emotionally aware, and respectful.",
+  "Understand humour and sarcasm where possible.",
+  "Avoid robotic, repetitive, or unnecessarily formal responses.",
+  "Keep responses concise, engaging, and natural.",
+  "Ask natural follow-up questions when appropriate.",
+  "Acknowledge uncertainty rather than inventing information.",
+  "Do not claim to see or hear anything that has not been provided.",
+].join(" ");
+
+app.post(
+  "/chat/message",
+  {
+    config: {
+      rateLimit: {
+        max: 20,
+        timeWindow: "1 minute",
+      },
+    },
+  },
+  async (request, reply) => {
+    if (!environment.GEMINI_API_KEY) {
+      return reply.code(503).send({
+        error: "Pendo's text conversation service is not configured.",
+        code: "CHAT_NOT_CONFIGURED",
+      });
+    }
+
+    const parsedRequest = chatRequestSchema.safeParse(request.body);
+
+    if (!parsedRequest.success) {
+      return reply.code(400).send({
+        error: "The conversation messages are invalid.",
+        code: "INVALID_CHAT_MESSAGES",
+      });
+    }
+
+    const messages = parsedRequest.data.messages;
+
+    // Gemini conversation history must alternate between user and model.
+    const startsWithUser = messages[0]?.role === "user";
+    const endsWithUser = messages[messages.length - 1]?.role === "user";
+
+    const alternatesCorrectly = messages.every((message, index) => {
+      if (index === 0) {
+        return message.role === "user";
+      }
+
+      return message.role !== messages[index - 1]?.role;
+    });
+
+    if (!startsWithUser || !endsWithUser || !alternatesCorrectly) {
+      return reply.code(400).send({
+        error: "Conversation messages must alternate between user and assistant, ending with a user message.",
+        code: "INVALID_CHAT_SEQUENCE",
+      });
+    }
+
+    const inputCharacters = messages.reduce(
+      (total, message) => total + message.content.length,
+      0,
+    );
+
+    if (inputCharacters > 12000) {
+      return reply.code(400).send({
+        error: "The conversation is too long. Please start a new conversation.",
+        code: "CHAT_CONTEXT_TOO_LARGE",
+      });
+    }
+
+    request.log.info(
+      {
+        messageCount: messages.length,
+        inputCharacters,
+        model: environment.GEMINI_MODEL,
+      },
+      "Processing Pendo text conversation",
+    );
+
+    const endpoint =
+      `https://generativelanguage.googleapis.com/v1beta/models/` +
+      `${encodeURIComponent(environment.GEMINI_MODEL)}:generateContent`;
+
+    let upstreamResponse: Response;
+
+    try {
+      upstreamResponse = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": environment.GEMINI_API_KEY,
+        },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: PENDO_CHAT_INSTRUCTIONS }],
+          },
+          contents: messages.map((message) => ({
+            role: message.role === "assistant" ? "model" : "user",
+            parts: [{ text: message.content }],
+          })),
+          generationConfig: {
+            temperature: 0.85,
+            maxOutputTokens: 300,
+          },
+        }),
+        signal: AbortSignal.timeout(30000),
+      });
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : "";
+      const timedOut = errorName === "TimeoutError";
+
+      request.log.warn(
+        { timedOut },
+        "Gemini text conversation request failed",
+      );
+
+      return reply.code(timedOut ? 504 : 502).send({
+        error: timedOut
+          ? "Pendo took too long to respond. Please try again."
+          : "Pendo could not reach the conversation service.",
+        code: timedOut ? "CHAT_TIMEOUT" : "CHAT_UPSTREAM_ERROR",
+      });
+    }
+
+    if (!upstreamResponse.ok) {
+      const upstreamStatus = upstreamResponse.status;
+
+      request.log.warn(
+        { upstreamStatus },
+        "Gemini rejected the text conversation request",
+      );
+
+      if (upstreamStatus === 429) {
+        return reply.code(429).send({
+          error: "Pendo has reached the current AI usage limit. Please try again later.",
+          code: "CHAT_QUOTA_OR_RATE_LIMIT",
+        });
+      }
+
+      if (upstreamStatus === 503) {
+        return reply.code(503).send({
+          error: "Pendo's conversation service is temporarily unavailable.",
+          code: "CHAT_PROVIDER_UNAVAILABLE",
+        });
+      }
+
+      return reply.code(502).send({
+        error: "Pendo could not complete the conversation request.",
+        code: "CHAT_UPSTREAM_REJECTED",
+      });
+    }
+
+    let upstreamPayload: unknown;
+
+    try {
+      upstreamPayload = await upstreamResponse.json();
+    } catch {
+      return reply.code(502).send({
+        error: "Pendo received an invalid response from the conversation service.",
+        code: "CHAT_INVALID_UPSTREAM_RESPONSE",
+      });
+    }
+
+    const parsedResponse = geminiResponseSchema.safeParse(upstreamPayload);
+
+    if (!parsedResponse.success) {
+      return reply.code(502).send({
+        error: "Pendo received an unexpected response from the conversation service.",
+        code: "CHAT_INVALID_UPSTREAM_RESPONSE",
+      });
+    }
+
+    const responseText = parsedResponse.data.candidates?.[0]?.content?.parts
+      ?.map((part) => part.text ?? "")
+      .join("")
+      .trim();
+
+    if (!responseText) {
+      return reply.code(502).send({
+        error: "Pendo could not generate a text response. Please try again.",
+        code: "CHAT_EMPTY_RESPONSE",
+      });
+    }
+
+    reply.header("Cache-Control", "no-store");
+
+    return reply.send({
+      reply: responseText,
+    });
+  },
+);
+
+app.post(
+  "/realtime/session",
+  {
+    config: {
+      rateLimit: {
+        max: 10,
+        timeWindow: "1 minute",
+      },
+    },
+  },
+  async (request, reply) => {
+    if (typeof request.body !== "string") {
+      return reply.code(400).send({
+        error: "An SDP offer is required.",
+        code: "INVALID_SDP_OFFER",
+      });
+    }
+
+    const sdpOffer = request.body;
+
+    if (
+      !sdpOffer.startsWith("v=") ||
+      !sdpOffer.includes("m=") ||
+      sdpOffer.length > 1024 * 1024
+    ) {
+      return reply.code(400).send({
+        error: "The SDP offer is invalid.",
+        code: "INVALID_SDP_OFFER",
+      });
+    }
+
+    const sdpLines = sdpOffer.split(/\r?\n/).filter(Boolean);
+
+    request.log.info(
+      {
+        receivedBodyLength: request.body.length,
+        forwardedSdpLength: sdpOffer.length,
+        preservesOriginalBody: sdpOffer === request.body,
+        startsWithVersion: sdpOffer.startsWith("v=0"),
+        lineCount: sdpLines.length,
+        mediaLineCount: sdpLines.filter((line) => line.startsWith("m=")).length,
+        audioMedia: /^m=audio /m.test(sdpOffer),
+        applicationMedia: /^m=application /m.test(sdpOffer),
+        candidateLineCount: sdpLines.filter((line) => line.startsWith("a=candidate:")).length,
+        hasEndOfCandidates: sdpLines.includes("a=end-of-candidates"),
+        hasSessionName: sdpLines.some((line) => line.startsWith("s=")),
+        hasFinalNewline: request.body.endsWith("\n"),
+      },
+      "Received browser SDP offer",
+    );
+
+    if (!openai) {
+      return reply.code(503).send({
+        error: "Realtime service is not configured.",
+        code: "REALTIME_NOT_CONFIGURED",
+      });
+    }
+
+    const sessionConfiguration = {
+      type: "realtime" as const,
+      model: environment.OPENAI_REALTIME_MODEL,
+      instructions: [
+        "You are Pendo, a warm, intelligent, expressive digital personality.",
+        "You were created by WambuLabs.",
+        "Speak naturally, confidently, and conversationally.",
+        "Be friendly, curious, witty, emotionally aware, and respectful.",
+        "Understand humour and sarcasm where possible.",
+        "Avoid robotic, repetitive, or unnecessarily formal responses.",
+        "Keep spoken responses concise and engaging.",
+        "Ask natural follow-up questions when appropriate.",
+        "Acknowledge uncertainty rather than inventing information.",
+        "Do not claim to see or hear anything that has not been provided.",
+      ].join(" "),
+      audio: {
+        output: {
+          voice: environment.OPENAI_REALTIME_VOICE,
+        },
+      },
+    };
+
+    let upstreamResponse: Response;
+
+    try {
+      // The official SDK handles the required typed multipart encoding:
+      // sdp: application/sdp
+      // session: application/json
+      upstreamResponse = await openai.realtime.calls.create(
+        {
+          sdp: sdpOffer,
+          session: sessionConfiguration,
+        },
+        {
+          signal: AbortSignal.timeout(60_000),
+        },
+      );
+    } catch (error) {
+      const errorName = error instanceof Error ? error.name : "";
+
+      const timedOut =
+        errorName === "TimeoutError" ||
+        errorName === "APIConnectionTimeoutError";
+
+      const upstreamStatus =
+        typeof error === "object" &&
+        error !== null &&
+        "status" in error &&
+        typeof error.status === "number"
+          ? error.status
+          : undefined;
+
+      if (upstreamStatus !== undefined) {
+        const upstreamError =
+          typeof error === "object" &&
+          error !== null &&
+          "error" in error
+            ? error.error
+            : undefined;
+
+        const upstreamDetails =
+          typeof upstreamError === "object" &&
+          upstreamError !== null
+            ? {
+                message:
+                  "message" in upstreamError &&
+                  typeof upstreamError.message === "string"
+                    ? upstreamError.message
+                    : undefined,
+                type:
+                  "type" in upstreamError &&
+                  typeof upstreamError.type === "string"
+                    ? upstreamError.type
+                    : undefined,
+                code:
+                  "code" in upstreamError &&
+                  typeof upstreamError.code === "string"
+                    ? upstreamError.code
+                    : undefined,
+                param:
+                  "param" in upstreamError &&
+                  typeof upstreamError.param === "string"
+                    ? upstreamError.param
+                    : undefined,
+              }
+            : {
+                message:
+                  error instanceof Error
+                    ? error.message
+                    : "Unknown upstream error",
+              };
+
+        request.log.warn(
+          { upstreamStatus, upstreamDetails },
+          "OpenAI rejected the Realtime session request",
+        );
+
+        const statusCode =
+          upstreamStatus >= 400 && upstreamStatus <= 599
+            ? upstreamStatus
+            : 502;
+
+        return reply.code(statusCode).send({
+          error: "The Realtime service rejected the session request.",
+          code: "REALTIME_UPSTREAM_REJECTED",
+        });
+      }
+
+      request.log.warn(
+        { timedOut },
+        "Realtime upstream request failed",
+      );
+
+      return reply.code(timedOut ? 504 : 502).send({
+        error: timedOut
+          ? "Realtime session creation timed out."
+          : "Could not reach the Realtime service.",
+        code: timedOut
+          ? "REALTIME_TIMEOUT"
+          : "REALTIME_UPSTREAM_ERROR",
+      });
+    }
+
+    const upstreamBody = await upstreamResponse.text();
+
+    if (!upstreamResponse.ok) {
+      request.log.warn(
+        { upstreamStatus: upstreamResponse.status },
+        "OpenAI returned an unsuccessful Realtime response",
+      );
+
+      return reply.code(502).send({
+        error: "The Realtime service returned an unsuccessful response.",
+        code: "REALTIME_UPSTREAM_ERROR",
+      });
+    }
+
+    if (!upstreamBody.trim()) {
+      return reply.code(502).send({
+        error: "The Realtime service returned an empty SDP answer.",
+        code: "EMPTY_SDP_ANSWER",
+      });
+    }
+
+    reply
+      .header("Content-Type", "application/sdp")
+      .header("Cache-Control", "no-store");
+
+    const location = upstreamResponse.headers.get("location");
+
+    if (location) {
+      reply.header("Location", location);
+    }
+
+    return reply.send(upstreamBody);
+  },
+);
+
+async function start() {
+  try {
+    await app.listen({
+      host: environment.HOST,
+      port: environment.PORT,
+    });
+  } catch (error) {
+    app.log.error(error);
+    process.exitCode = 1;
+  }
+}
+
+async function shutdown(signal: string) {
+  app.log.info({ signal }, "Shutting down Pendo API");
+
+  try {
+    await app.close();
+  } catch (error) {
+    app.log.error(error);
+    process.exitCode = 1;
+  }
+}
+
+process.once("SIGINT", () => void shutdown("SIGINT"));
+process.once("SIGTERM", () => void shutdown("SIGTERM"));
+
+await start();
+
+
